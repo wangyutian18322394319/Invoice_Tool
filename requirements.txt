@@ -1,0 +1,7 @@
+Pillow>=10
+pypdfium2>=4.30
+requests>=2.31
+defusedxml>=0.7.1
+pywin32>=306
+pypdf>=5
+reportlab>=4

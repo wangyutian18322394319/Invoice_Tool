@@ -1,0 +1,34 @@
+using Avalonia;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Styling;
+using FluentAvalonia.Styling;
+using System.Threading;
+
+namespace InvoiceDesk;
+
+internal static class Program
+{
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        using var mutex = new Mutex(true, @"Local\InvoiceDeskFluent", out var first);
+        if (first) AppBuilder.Configure<DeskApp>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
+    }
+}
+
+public sealed class DeskApp : Application
+{
+    public override void Initialize()
+    {
+        RequestedThemeVariant = ThemeVariant.Light;
+        Styles.Add(new FluentAvaloniaTheme { PreferSystemTheme = false,
+            PreferUserAccentColor = false, CustomAccentColor = Avalonia.Media.Color.Parse(DeskWindow.AccentBlue) });
+    }
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            desktop.MainWindow = new DeskWindow(desktop.Args?.FirstOrDefault());
+        base.OnFrameworkInitializationCompleted();
+    }
+}
