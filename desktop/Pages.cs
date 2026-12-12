@@ -322,9 +322,13 @@ public sealed partial class DeskWindow
                 var c=new CheckBox{IsChecked=true,Content=Label(record.Str("name")+" → "+invoice.Str("number")+"\n"+s.Str("reason"),13)};
                 panel.Children.Add(c);checks.Add((c,s));
             }
-            if(await Dialog("确认付款关联建议",new ScrollViewer{MaxHeight=370,Content=panel},"确认所选关联"))
-                foreach(var (c,s) in checks.Where(v=>v.Item1.IsChecked==true))
-                    if(!await Run(new{op="link",records=new[]{s.Str("record")},ids=new[]{s.Str("invoice")}},"关联付款"))break;
+            if(!await Dialog("确认付款关联建议",new ScrollViewer{MaxHeight=370,Content=panel},"确认所选关联"))return;
+            var pairs=checks.Where(v=>v.Item1.IsChecked==true)
+                .Select(v=>new {record=v.Item2.Str("record"),invoice=v.Item2.Str("invoice")}).ToArray();
+            if(pairs.Length==0)return;
+            if(engine.Native) await Run(new{op="link_pairs",pairs},"批量关联付款");
+            else foreach(var pair in pairs)
+                if(!await Run(new{op="link",records=new[]{pair.record},ids=new[]{pair.invoice}},"关联付款"))break;
         }
         Grid Pane(Control title,Control table,Control actions,Control preview){
             var g=new Grid{RowDefinitions=new RowDefinitions("Auto,2*,Auto,3*"),RowSpacing=6};

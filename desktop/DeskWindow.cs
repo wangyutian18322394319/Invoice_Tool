@@ -252,6 +252,8 @@ public sealed partial class DeskWindow : AppWindow
             var message=result.Str("message");
             status.Text=message.Length>0?message.Split('\n')[0]:result["dirty"]?.GetValue<bool>()==true?"草稿已自动保存":"项目已保存";
             if(opening && result["dirty"]?.GetValue<bool>()==true)status.Text="已恢复自动保存的草稿";
+            if(opening && (int?)result["step"] >= 5 && Forms.Any(f=>f.Str("preview")==""))
+                status.Text="验收单预览缺失或已过期，请在“单据预览”重新生成。";
             Render();
             if(message.Contains('\n')) await Notice("处理结果",message.Trim());
             return true;
@@ -305,6 +307,7 @@ public sealed partial class DeskWindow : AppWindow
     private void Render()
     {
         step=Math.Clamp((int?)project!["step"]-1??0,0,5);
+        if(step==5 && Forms.Any(f=>f.Str("preview")==""))step=4;
         navigation.IsPaneVisible=true; SyncNav(); projectTitle.Text=project!.Str("name"); TopCommands();
         var grid=new Grid { Margin=new Thickness(22,18,22,12), RowDefinitions=new RowDefinitions("Auto,*,Auto"), RowSpacing=12 };
         Add(grid,Column(Label(Titles[step],28,true),Label(Hints[step])),0);

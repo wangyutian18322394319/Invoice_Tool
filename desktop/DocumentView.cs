@@ -86,9 +86,13 @@ internal sealed class DocumentView : Grid
                 await Task.Delay(55);
                 if(request!=generation)continue;
                 try {
-                    var result=await engine.Call(new{op="image",path,page});
+                    var result=await engine.Image(path,page);
                     if(request!=generation)continue;
-                    var loaded=await Task.Run(()=>{using var stream=new MemoryStream(Convert.FromBase64String(result.Str("data")));return new Bitmap(stream);});
+                    var loaded=await Task.Run(()=>{
+                        var png=result["png"]?.GetValue<byte[]>() ?? Convert.FromBase64String(result.Str("data"));
+                        using var stream=new MemoryStream(png);
+                        return new Bitmap(stream);
+                    });
                     if(request!=generation){loaded.Dispose();continue;}
                     bitmap=loaded;image.Source=bitmap;pages=(int?)result["pages"]??0;
                     label.Text=$"{page+1} / {pages}";previous.IsEnabled=page>0;next.IsEnabled=page+1<pages;SizeImage();

@@ -11,6 +11,11 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args is ["--invoice-excel"])
+        {
+            Environment.ExitCode = ExcelBridge.Run();
+            return;
+        }
         using var mutex = new Mutex(true, @"Local\InvoiceDeskFluent", out var first);
         if (first) AppBuilder.Configure<DeskApp>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
     }

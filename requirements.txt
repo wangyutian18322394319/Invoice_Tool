@@ -1,5 +1,5 @@
 Pillow>=10
-pypdfium2>=4.30
+pypdfium2==5.10.1
 requests>=2.31
 defusedxml>=0.7.1
 pywin32>=306

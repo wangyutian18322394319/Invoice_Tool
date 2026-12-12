@@ -12,7 +12,7 @@ from pathlib import Path
 
 from core import Invoice, decimal, display_item_name, is_blank, is_discount_item, money
 
-EXPORT_RULE_VERSION = "complete-reimbursement-packet-v1"
+EXPORT_RULE_VERSION = "acceptance-a4-v2"
 
 
 def reimbursement_date_cells(value: str) -> tuple[int, str, str]:
@@ -142,11 +142,35 @@ def export_group(
         sheet.Range("D2").Value = month_label
         sheet.Range("E2").Value = day_label
         sheet.Range("A3").Value = "单位名称："
+        sheet.Range("E3:F3").NumberFormat = "@"
         sheet.Range("E3").Value = project_code or ""
+        sheet.Range("E3:F3").Borders(10).LineStyle = 1
+        sheet.Range(f"B5:B{last}").HorizontalAlignment = -4108
+        sheet.Range(f"C5:E{total_row}").ShrinkToFit = True
         for index in range(book.Worksheets.Count, 1, -1):
             book.Worksheets(index).Delete()
-        sheet.PageSetup.PrintArea = f"$A$1:$F${last + 4}"
-        sheet.PageSetup.PrintTitleRows = "$1:$4"
+        # XLS templates may restore printer-specific zoom or a break before F.
+        for r in (last + 3, last + 4):
+            line = sheet.Range(f"A{r}:F{r}")
+            if sheet.Cells(r, 1).Value and not any(sheet.Range(f"B{r}:F{r}").Value[0]):
+                line.Merge()
+                line.WrapText = True
+                line.HorizontalAlignment = -4131
+                line.RowHeight = 35 if len(str(sheet.Cells(r, 1).Value)) > 35 else 22
+        sheet.ResetAllPageBreaks()
+        layout = sheet.PageSetup
+        layout.PaperSize = 9
+        layout.Orientation = 1
+        layout.PrintArea = f"$A$1:$F${last + 4}"
+        layout.PrintTitleRows = "$1:$4"
+        layout.PrintTitleColumns = ""
+        layout.CenterHorizontally = True
+        layout.Zoom = False
+        layout.FitToPagesWide = 1
+        layout.FitToPagesTall = False
+        breaks = sheet.HPageBreaks
+        if breaks.Count and breaks.Item(breaks.Count).Location.Row > last:
+            sheet.HPageBreaks.Add(Before=sheet.Rows(max(5, last - 2)))
         app.CutCopyMode = False
         app.CalculateFull()
         xlsx = staging / f"{stem}.xlsx"
@@ -173,6 +197,11 @@ def export_group(
                 raise ValueError(f"第 {r} 行含税单价保存不一致")
         if not pdf.is_file() or pdf.stat().st_size == 0:
             raise ValueError("PDF 导出失败")
+        from pypdf import PdfReader
+        for page in PdfReader(pdf).pages:
+            content = re.sub(r"\s+", "", page.extract_text() or "")
+            if any(header not in content for header in actual):
+                raise ValueError("验收单分页异常，六列表头未在同一页完整显示，请检查模板和打印机设置")
         audit = {"group": group, "created": datetime.now().isoformat(),
                  "reimbursement_date": reimbursement_date, "project_code": project_code,
                  "rule_version": EXPORT_RULE_VERSION,

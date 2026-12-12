@@ -5,6 +5,7 @@ build*/
 dist*/
 desktop/bin/
 desktop/obj/
+engine/target/
 data/*
 !data/public/
 data/public/*
