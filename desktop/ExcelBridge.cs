@@ -8,13 +8,45 @@ internal static class ExcelBridge
     private record Job(string Template, string Workbook, string Pdf, string Date,
         string Code, string[] Headers, JsonElement[][] Rows, decimal Total);
 
+    // The engine closes stdin after an idle period. Jobs run on this STA only.
+    public static int Serve()
+    {
+        using var input = new StreamReader(Console.OpenStandardInput());
+        using var output = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+        dynamic? app = null;
+        try
+        {
+            app = StartExcel();
+            while (input.ReadLine() is { } line)
+            {
+                var job = JsonSerializer.Deserialize<Job>(line)
+                    ?? throw new InvalidDataException("缺少验收单数据");
+                Write(job, app);
+                output.WriteLine("{\"ok\":true}");
+                // Release transient COM proxies between workbooks.
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            try { output.WriteLine(JsonSerializer.Serialize(new { error = ex.Message })); }
+            catch (IOException) { }
+            return 1;
+        }
+        finally { app?.Quit(); }
+    }
+
     public static int Run()
     {
         try
         {
             var job = JsonSerializer.Deserialize<Job>(Console.OpenStandardInput())
                 ?? throw new InvalidDataException("缺少验收单数据");
-            Write(job);
+            dynamic app = StartExcel();
+            try { Write(job, app); }
+            finally { app.Quit(); }
             return 0;
         }
         catch (Exception ex)
@@ -25,13 +57,12 @@ internal static class ExcelBridge
         }
     }
 
-    private static void Write(Job job)
+    private static object StartExcel()
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         var type = Type.GetTypeFromProgID("Excel.Application") ??
-            throw new InvalidOperationException("请先安装 Microsoft Excel");
+            throw new InvalidOperationException("此自定义模板需要 Microsoft Excel。可改用软件自带的标准验收单模板。");
         dynamic app = Activator.CreateInstance(type)!;
-        dynamic? book = null;
         try
         {
             app.Visible = false;
@@ -40,10 +71,26 @@ internal static class ExcelBridge
             app.AskToUpdateLinks = false;
             app.EnableEvents = false;
             app.ScreenUpdating = false;
-            book = app.Workbooks.Open(job.Template, UpdateLinks: 0, ReadOnly: true);
+            return app;
+        }
+        catch
+        {
+            app.Quit();
+            throw;
+        }
+    }
+
+    private static void Write(Job job, dynamic app)
+    {
+        dynamic? book = null;
+        try
+        {
+            book = app.Workbooks.Open(job.Template, UpdateLinks: 0, ReadOnly: true,
+                IgnoreReadOnlyRecommended: true, AddToMru: false);
             dynamic sheet = book.Worksheets[1];
+            object[,] headers = sheet.Range["A4:F4"].Value2;
             for (int c = 1; c <= 6; ++c)
-                if (Convert.ToString(sheet.Cells[4,c].Value2)?.Trim() != job.Headers[c-1])
+                if (Convert.ToString(headers[1,c])?.Trim() != job.Headers[c-1])
                     throw new InvalidDataException("第 4 行模板表头不匹配，请检查六列顺序");
             int end = Math.Min(10000, (int)sheet.UsedRange.Rows.Count + (int)sheet.UsedRange.Row - 1);
             if (end < 6 || job.Rows.Length == 0) throw new InvalidDataException("模板或明细为空");
@@ -123,7 +170,7 @@ internal static class ExcelBridge
             sheet.Range["E3:F3"].Borders[10].LineStyle = 1;
             for (int i = book.Worksheets.Count; i > 1; i--) book.Worksheets[i].Delete();
             SetupPrint(sheet,app,last);
-            app.CalculateFull();
+            sheet.Calculate();
             book.SaveAs(job.Workbook, FileFormat: 51);
             sheet.ExportAsFixedFormat(0, job.Pdf, 0, true, false);
             book.Close(false);
@@ -134,8 +181,7 @@ internal static class ExcelBridge
         }
         finally
         {
-            try { book?.Close(false); }
-            finally { app.Quit(); }
+            book?.Close(false);
         }
     }
 
@@ -152,16 +198,22 @@ internal static class ExcelBridge
             line.RowHeight = Math.Min(400, Math.Ceiling(note.Length / 35.0) * 18 + 4);
         }
         sheet.ResetAllPageBreaks();
-        dynamic layout = sheet.PageSetup;
-        layout.PaperSize = 9;
-        layout.Orientation = 1;
-        layout.PrintArea = "$A$1:$F$" + (last+4);
-        layout.PrintTitleRows = "$1:$4";
-        layout.PrintTitleColumns = "";
-        layout.CenterHorizontally = true;
-        layout.Zoom = false;
-        layout.FitToPagesWide = 1;
-        layout.FitToPagesTall = false;
+        // Commit all printer settings together before reading the real page breaks.
+        app.PrintCommunication = false;
+        try
+        {
+            dynamic layout = sheet.PageSetup;
+            layout.PaperSize = 9;
+            layout.Orientation = 1;
+            layout.PrintArea = "$A$1:$F$" + (last+4);
+            layout.PrintTitleRows = "$1:$4";
+            layout.PrintTitleColumns = "";
+            layout.CenterHorizontally = true;
+            layout.Zoom = false;
+            layout.FitToPagesWide = 1;
+            layout.FitToPagesTall = false;
+        }
+        finally { app.PrintCommunication = true; }
         dynamic breaks = sheet.HPageBreaks;
         int count = breaks.Count;
         if (count > 0 && breaks[count].Location.Row > last && last > 5)

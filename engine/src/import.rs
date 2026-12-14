@@ -181,6 +181,17 @@ pub fn run(p: &mut Project, q: &V, preview: &mut Preview, cancel: &AtomicBool) -
                 .join("templates")
                 .join(format!("template-{}.{ext}", &hash(&bytes)[..12]));
             copy(&file, &bytes, &mut b.files)?;
+            message = if crate::acceptance::supported(&bytes) {
+                "已选择原生模板，无需安装 Excel"
+            } else {
+                "已选择自定义模板，生成预览需要 Microsoft Excel"
+            }
+            .into();
+            if b.data["template"] == json!(file) {
+                let mut view = p.view(false);
+                view["message"] = json!(message);
+                return Ok(view);
+            }
             b.data["template"] = json!(file);
             "更换验收单模板"
         }

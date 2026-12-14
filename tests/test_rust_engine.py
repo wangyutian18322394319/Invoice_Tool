@@ -355,10 +355,21 @@ def test_batch_pairing_is_atomic(client, tmp_path):
     assert Project.load_draft(tmp_path / ".autosave/session.json")[0].revision == 1
 
 
-@pytest.mark.skipif(os.environ.get("INVOICE_TEST_EXCEL") != "1", reason="Requires Microsoft Excel")
+@pytest.fixture
+def native_client(tmp_path, monkeypatch):
+    # The native path must work even when the COM helper is unavailable.
+    monkeypatch.setenv("INVOICE_DISABLE_EXCEL", "1")
+    engine = Client(tmp_path)
+    try:
+        yield engine.request
+    finally:
+        engine.close()
+
+
 @pytest.mark.parametrize("length", [2, 72])
-def test_excel_output_and_packet(client, tmp_path, length):
-    """Exercise Excel using only the anonymized teaching assets and synthetic rows."""
+def test_excel_output_and_packet(native_client, tmp_path, length):
+    """Exercise both native outputs with anonymized material and synthetic rows."""
+    client = native_client
     from PIL import Image
     from pypdf import PdfReader
     from zipfile import ZipFile
@@ -389,18 +400,38 @@ def test_excel_output_and_packet(client, tmp_path, length):
                                      state="recognized", complete=True, reviewed=True))
     (root / "project.json").write_text(json.dumps(data), encoding="utf8")
     client("open", path=str(root))
+    if length == 2:
+        custom = tmp_path / "custom.xls"
+        custom.write_bytes(Path(data["template"]).read_bytes() + b"custom")
+        assert "自定义模板" in client("template", path=str(custom))["message"]
+        with pytest.raises(ValueError, match="已禁用 Excel"):
+            client("preview", ids=[form["id"]])
+        assert "原生模板" in client("template", path=data["template"])["message"]
+    client("step", step=4)
+    client("step", step=5)
     preview = client("preview", ids=[form["id"]])
     pdf = Path(preview["forms"][0]["preview"])
     xlsx = pdf.with_suffix(".xlsx")
+    repeated = client("preview", ids=[form["id"]])
+    assert Path(repeated["forms"][0]["preview"]) == pdf
+    assert "复用 1 组" in repeated["message"]
+    assert len(list(pdf.parent.parent.iterdir())) == 1
     with ZipFile(xlsx) as workbook:
         sheet = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+        assert sheet.find(".//{*}pageSetup").get("paperSize") == "9"
+        assert float(sheet.find(".//{*}c[@r='D5']/{*}v").text) == pytest.approx(1 / 3)
+        assert float(sheet.find(f".//{{*}}c[@r='E{5+length}']/{{*}}v").text) == length
+        assert "$1:$4" in workbook.read("xl/workbook.xml").decode()
         assert sheet.find(".//{*}pageSetUpPr").get("fitToPage") == "1"
         assert sheet.find(".//{*}pageSetup").get("fitToWidth", "1") == "1"
         assert sheet.find(".//{*}pageSetup").get("fitToHeight") == "0"
         assert sheet.find(".//{*}c[@r='D5']/{*}f").text == "E5/C5"
         assert sheet.find(f".//{{*}}c[@r='E{5+length}']/{{*}}f").text == f"SUM(E5:E{4+length})"
     pages = ["".join(page.extract_text().split()) for page in PdfReader(pdf).pages]
-    assert (len(pages) == 1) == (length == 2)
+    assert len(pages) == (1 if length == 2 else 3)
+    assert all("0.3333" in page and "教学示例" in page for page in pages)
+    assert sum(page.count("教学示例") for page in pages) == length
+    assert all("经办人" not in page for page in pages[:-1])
     assert all(all(label in page for label in ("材料名称", "单位", "数量", "单价", "金额", "供应商", form["project_code"]))
                and "###" not in page for page in pages)
     assert all(word in pages[-1] for word in ("合计", "经办人", "验收人", "负责人", "备查"))
@@ -416,3 +447,21 @@ def test_excel_output_and_packet(client, tmp_path, length):
     with pytest.raises(ValueError, match="重新生成预览"):
         client("export", ids=[form["id"]])
     assert len(list((root / "output").iterdir())) == 1
+
+    if length == 2:
+        # Repair a corrupted workbook, then change only the payment metadata.
+        repaired = client("preview", ids=[form["id"]])
+        master = Path(repaired["forms"][0]["preview"])
+        assert master != pdf and "生成 1 组" in repaired["message"]
+        assert master.with_suffix(".xlsx").read_bytes().startswith(b"PK")
+        client("unlink", ids=["b"], records=["proof"])
+        refreshed = client("preview", ids=[form["id"]])
+        current = Path(refreshed["forms"][0]["preview"])
+        assert current != master and "复用 1 组" in refreshed["message"]
+        assert current.read_bytes() == master.read_bytes()
+        audit = json.loads((current.parent / "明细追溯.json").read_bytes())
+        assert all("proof" not in row["payment_ids"] for row in audit["invoices"])
+        client("form_fields", id=form["id"], values={"project_code": "QA20261213"})
+        changed = client("preview", ids=[form["id"]])
+        assert "生成 1 组" in changed["message"]
+        assert "QA20261213" in PdfReader(changed["forms"][0]["preview"]).pages[0].extract_text()

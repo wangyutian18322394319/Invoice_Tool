@@ -1,5 +1,7 @@
+mod acceptance;
 mod api;
 mod checks;
+mod excel;
 mod export;
 mod import;
 mod matching;
@@ -42,6 +44,7 @@ struct Engine {
     settings: api::Settings,
     cancel: Arc<AtomicBool>,
     preview: preview::Preview,
+    excel: excel::Excel,
 }
 impl Engine {
     fn execute(&mut self, q: &V) -> Result<V> {
@@ -62,6 +65,7 @@ impl Engine {
                     project.data["current_step"] = json!(5);
                     view["step"] = json!(5);
                 }
+                self.excel.prepare(&project.data);
                 self.project = Some(project);
                 return Ok(view);
             }
@@ -70,9 +74,16 @@ impl Engine {
         let p = self.project.as_mut().context("请先打开项目")?;
         match op {
             "state" => Ok(p.view(false)),
-            "save" | "step" | "item" | "delete_item" | "review" | "assign" | "unassign"
-            | "link" | "unlink" | "link_pairs" | "edit" | "form_fields" => p.apply(q),
-            "preview" | "export" => export::run(p, q, self.preview.library()?, &self.cancel),
+            "step" => {
+                let result = p.apply(q)?;
+                self.excel.prepare(&p.data);
+                Ok(result)
+            }
+            "save" | "item" | "delete_item" | "review" | "assign" | "unassign" | "link"
+            | "unlink" | "link_pairs" | "edit" | "form_fields" => p.apply(q),
+            "preview" | "export" => {
+                export::run(p, q, self.preview.library()?, &mut self.excel, &self.cancel)
+            }
             "template" | "import" | "remove" => import::run(p, q, &mut self.preview, &self.cancel),
             "recognize" | "form_ocr" | "suggest" => {
                 let mut reader = recognize::Reader {

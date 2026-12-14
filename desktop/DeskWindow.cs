@@ -187,13 +187,29 @@ public sealed partial class DeskWindow : AppWindow
         {
             commands.Children.Add(ActionButton("切换项目", () => { Home(); return Task.CompletedTask; }));
             commands.Children.Add(ActionButton("保存项目", () => Run(new { op="save" },"保存项目")));
-            commands.Children.Add(ActionButton("更换模板", async () => {
-                var files=await Pick("选择验收单模板",false,"*.xls","*.xlsx"); if(files.Length>0)
-                    await Run(new {op="template",path=files[0]},"更换模板"); }));
+            commands.Children.Add(ActionButton("更换模板", ChooseTemplate));
         }
         commands.Children.Add(settingsButton);
         commands.Children.Add(ActionButton("使用教程", () => ShowGuide()));
     }
+    private async Task ChooseTemplate()
+    {
+        var dialog = new ContentDialog {
+            Title = "更换验收单模板",
+            Content = Label("标准模板由本机直接生成，无需安装 Excel。选择其他自定义模板时，需要 Microsoft Excel 保留原有版式。更换后请重新生成预览。"),
+            PrimaryButtonText = "使用标准模板", SecondaryButtonText = "选择文件", CloseButtonText = "取消"
+        };
+        var result = await dialog.ShowAsync(this);
+        if (result == ContentDialogResult.None) return;
+        if (result == ContentDialogResult.Primary)
+        {
+            await Run(new { op="template", path=Path.Combine(AppContext.BaseDirectory,"templates","验收单.xls") }, "使用标准模板");
+            return;
+        }
+        var files = await Pick("选择验收单模板",false,"*.xls","*.xlsx");
+        if (files.Length>0) await Run(new {op="template",path=files[0]},"更换模板");
+    }
+
     private void Home()
     {
         tourActive = false; project = null; projectTitle.Text="发票整理"; status.Text="就绪"; TopCommands();

@@ -11,6 +11,11 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (args is ["--invoice-excel-server"])
+        {
+            Environment.ExitCode = ExcelBridge.Serve();
+            return;
+        }
         if (args is ["--invoice-excel"])
         {
             Environment.ExitCode = ExcelBridge.Run();

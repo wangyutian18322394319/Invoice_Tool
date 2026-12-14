@@ -389,7 +389,7 @@ public sealed partial class DeskWindow
         if(Guiding && preview){
             if(Forms.Any(f=>f.Str("id")==formId && f.Str("preview")!=""))
                 SetTourTask(null,"预览已生成。检查两项材料及 275 元合计，再点击下一步。",true);
-            else SetTourTask(header.Children[1],"点击“生成本组预览”，等待 Excel 生成实际打印页。");
+            else SetTourTask(header.Children[1],"点击“生成本组预览”，检查打印页中的项目编号、明细和合计。");
         }
         if(preview)return Section(header,new DocumentView(images,Forms.FirstOrDefault(f=>f.Str("id")==formId)?.Str("preview")??""));
         header.Children.Add(ActionButton("打开输出目录",()=>{

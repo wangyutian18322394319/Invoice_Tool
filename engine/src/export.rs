@@ -1,17 +1,15 @@
 use crate::{checks, emit, model, now, preview::Pdfium, rows, store::Project, string};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use rust_decimal::Decimal;
 use serde_json::{json, Value as V};
 use std::{
-    env, fs,
-    io::Write,
+    fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub const RULE: &str = "acceptance-a4-v2";
-const HEADERS: [&str; 6] = ["材料名称", "单位", "数量", "单价", "金额", "供应商"];
+pub const RULE: &str = "acceptance-a4-v3";
+pub(crate) const HEADERS: [&str; 6] = ["材料名称", "单位", "数量", "单价", "金额", "供应商"];
 
 fn safe_name(name: &str) -> String {
     let cleaned: String = name
@@ -152,64 +150,47 @@ fn packet_files(
     Ok(sources)
 }
 
-fn print_excel(job: &V) -> Result<()> {
-    let core = env::current_exe()?;
-    let mut desktop = core
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("发票整理工具.exe");
-    if !desktop.is_file() {
-        if let Some(root) = core
-            .ancestors()
-            .find(|p| p.join("desktop/InvoiceDesk.csproj").is_file())
-        {
-            for mode in ["Debug", "Release"] {
-                for rid in ["", "win-x64"] {
-                    let path = root
-                        .join("desktop/bin")
-                        .join(mode)
-                        .join("net8.0")
-                        .join(rid)
-                        .join("发票整理工具.exe");
-                    if path.is_file() {
-                        desktop = path
-                    }
-                }
-            }
-        }
-    }
-    let mut cmd = Command::new(desktop);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .arg("--invoice-excel")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("无法启动 Excel 打印组件")?;
-    let sent = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(job)?);
-    let output = child.wait_with_output()?;
-    sent?;
-    if !output.status.success() {
-        let e: V = serde_json::from_slice(&output.stdout).context("Excel 打印组件意外退出")?;
-        bail!("Excel：{}", string(&e["error"]))
-    }
-    Ok(())
+// Read and authenticate both files before copying either. During preview a
+// cache miss can be repaired, but export must reject any changed print master.
+fn checked_file(root: &Path, source: &Path, digest: &V) -> Result<Vec<u8>> {
+    let source = source
+        .canonicalize()
+        .context("预览文件缺失，请重新生成预览")?;
+    ensure!(source.starts_with(root), "预览路径已变更，请重新生成预览");
+    let bytes = fs::read(source)?;
+    ensure!(
+        *digest == crate::import::hash(&bytes),
+        "预览文件已更改，请重新生成预览"
+    );
+    Ok(bytes)
 }
 
-pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<V> {
+fn checked_preview(root: &Path, prior: &V, input_hash: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        prior["rule_version"] == RULE && prior["input_hash"] == input_hash,
+        "验收单模板或数据已更改，请重新生成预览"
+    );
+    let pdf = Path::new(string(&prior["pdf"]));
+    let dir = root.canonicalize()?;
+    Ok((
+        checked_file(&dir, pdf, &prior["pdf_hash"])?,
+        checked_file(&dir, &pdf.with_extension("xlsx"), &prior["xlsx_hash"])?,
+    ))
+}
+
+pub fn run(
+    p: &mut Project,
+    q: &V,
+    pdf: &Pdfium,
+    excel: &mut crate::excel::Excel,
+    cancel: &AtomicBool,
+) -> Result<V> {
     let _guard = p.lock()?;
     let publish = q["op"] == "export";
     let state = p.view(false);
+    let mut reused = 0;
+    let mut printed = 0;
+    let preview_dir = p.root.join(".autosave/previews");
     for id in q["ids"].as_array().context("缺少报销单")? {
         if cancel.load(Ordering::SeqCst) {
             break;
@@ -231,6 +212,37 @@ pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<
         let (lines, total) = details(&invoices)?;
         let name = string(&shown["name"]);
         emit(&json!({"progress":format!("正在生成 · {name}")}))?;
+        let template = Path::new(string(&p.data["template"]));
+        ensure!(template.is_file(), "验收单模板不存在");
+        // A checked preview is the print master. Reusing it avoids a second
+        // Excel launch and printer-dependent differences between the two PDFs.
+        let template_bytes = fs::read(template)?;
+        let input_hash = crate::import::hash(&serde_json::to_vec(&json!([
+            RULE,
+            crate::import::hash(&template_bytes),
+            lines,
+            form["date"],
+            form["project_code"]
+        ]))?);
+        let prior = &p.data["previews"][key];
+        let cached = checked_preview(&preview_dir, prior, &input_hash);
+        let cached = if publish && prior.get("input_hash").is_some() {
+            Some(cached?)
+        } else {
+            cached.ok()
+        };
+        if !publish && cached.is_some() {
+            reused += 1;
+            // No new draft or preview directory for an identical request.
+            // A changed project revision still needs a fresh audit trail.
+            if prior["revision"] == p.data["revision"] {
+                let audit = Path::new(string(&prior["pdf"])).with_file_name("明细追溯.json");
+                if checked_file(&preview_dir.canonicalize()?, &audit, &prior["audit_hash"]).is_ok()
+                {
+                    continue;
+                }
+            }
+        }
         let target = p.root.join(if publish {
             "output"
         } else {
@@ -255,47 +267,27 @@ pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<
         } else {
             vec![]
         };
-        let template = Path::new(string(&p.data["template"]));
-        ensure!(template.is_file(), "验收单模板不存在");
         let workbook = staging.path().join(format!("{stem}.xlsx"));
-        let job = json!({"Template":template,"Workbook":workbook,"Pdf":output,"Date":form["date"],"Code":form["project_code"],"Headers":HEADERS,"Rows":lines,"Total":total.parse::<serde_json::Number>()?});
-        // A checked preview is the print master. Reusing it avoids a second
-        // Excel launch and printer-dependent differences between the two PDFs.
-        let input_hash = crate::import::hash(&serde_json::to_vec(&json!([
-            RULE,
-            crate::import::hash(&fs::read(template)?),
-            lines,
-            form["date"],
-            form["project_code"]
-        ]))?);
-        let prior = &p.data["previews"][key];
-        if publish && prior.get("input_hash").is_some() {
-            ensure!(
-                prior["input_hash"] == input_hash,
-                "验收单模板或数据已更改，请重新生成预览"
-            );
-            let prior_pdf = Path::new(string(&prior["pdf"]));
-            let preview_dir = p.root.join(".autosave/previews").canonicalize()?;
-            for (source, dest, digest) in [
-                (prior_pdf.to_path_buf(), &output, "pdf_hash"),
-                (prior_pdf.with_extension("xlsx"), &workbook, "xlsx_hash"),
-            ] {
-                let source = source
-                    .canonicalize()
-                    .context("预览文件缺失，请重新生成预览")?;
-                ensure!(
-                    source.starts_with(&preview_dir),
-                    "预览路径已变更，请重新生成预览"
-                );
-                let bytes = fs::read(source)?;
-                ensure!(
-                    prior[digest] == crate::import::hash(&bytes),
-                    "预览文件已更改，请重新生成预览"
-                );
-                fs::write(dest, bytes)?;
-            }
+        if let Some((pdf_bytes, xlsx_bytes)) = cached {
+            fs::write(&output, pdf_bytes)?;
+            fs::write(&workbook, xlsx_bytes)?;
         } else {
-            print_excel(&job)?;
+            if crate::acceptance::supported(&template_bytes) {
+                emit(&json!({"progress":format!("正在生成 XLSX 和 PDF · {name}")}))?;
+                crate::acceptance::generate(
+                    &template_bytes,
+                    form,
+                    &lines,
+                    &total,
+                    &workbook,
+                    &output,
+                )?;
+            } else {
+                emit(&json!({"progress":format!("自定义模板，正在调用 Excel · {name}")}))?;
+                let job = json!({"Template":template,"Workbook":workbook,"Pdf":output,"Date":form["date"],"Code":form["project_code"],"Headers":HEADERS,"Rows":lines,"Total":total.parse::<serde_json::Number>()?});
+                excel.print(&job)?;
+            }
+            printed += 1;
         }
         if cancel.load(Ordering::SeqCst) {
             break;
@@ -310,10 +302,8 @@ pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<
         let audit = json!({"group":name,"created":now(),"reimbursement_date":form["date"],"project_code":form["project_code"],"rule_version":RULE,
             "rule":"金额取自原票，含税单价为金额除以数量，显示四位小数。折扣可单独填写含税金额，无数量或数量为零时单价留空。合计仅汇总金额列。",
             "item_count":lines.len(),"gross_total":total,"invoices":invoices});
-        fs::write(
-            staging.path().join("明细追溯.json"),
-            serde_json::to_vec_pretty(&audit)?,
-        )?;
+        let audit = serde_json::to_vec_pretty(&audit)?;
+        fs::write(staging.path().join("明细追溯.json"), &audit)?;
         if publish {
             pdf.assemble(&sources, &staging.path().join(&packet))?
         }
@@ -329,6 +319,7 @@ pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<
             info["total"] = json!(total);
             next["exports"].as_array_mut().unwrap().push(info);
         } else {
+            info["audit_hash"] = json!(crate::import::hash(&audit));
             info["input_hash"] = json!(input_hash);
             info["pdf_hash"] = json!(crate::import::hash(&fs::read(&output)?));
             info["xlsx_hash"] = json!(crate::import::hash(&fs::read(&workbook)?));
@@ -349,6 +340,43 @@ pub fn run(p: &mut Project, q: &V, pdf: &Pdfium, cancel: &AtomicBool) -> Result<
     let mut result = p.view(false);
     if cancel.load(Ordering::SeqCst) {
         result["message"] = json!("任务已停止")
+    } else if !publish {
+        result["message"] = json!(format!(
+            "预览完成，生成 {printed} 组，校验后复用 {reused} 组"
+        ))
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_requires_matching_input_and_both_files_inside_cache() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let dir = project.path().join("previews");
+        fs::create_dir(&dir)?;
+        let pdf = dir.join("test.pdf");
+        let xlsx = pdf.with_extension("xlsx");
+        fs::write(&pdf, b"pdf")?;
+        fs::write(&xlsx, b"xlsx")?;
+        let mut entry = json!({
+            "pdf": pdf, "rule_version": RULE, "input_hash": "current",
+            "pdf_hash": crate::import::hash(b"pdf"), "xlsx_hash": crate::import::hash(b"xlsx")
+        });
+        assert!(checked_preview(&dir, &entry, "current").is_ok());
+        assert!(checked_preview(&dir, &entry, "changed").is_err());
+        fs::write(&pdf, b"corrupt")?;
+        assert!(checked_preview(&dir, &entry, "current").is_err());
+        fs::write(&pdf, b"pdf")?;
+        fs::remove_file(&xlsx)?;
+        assert!(checked_preview(&dir, &entry, "current").is_err());
+        let outside = project.path().join("other.pdf");
+        fs::write(&outside, b"pdf")?;
+        fs::write(outside.with_extension("xlsx"), b"xlsx")?;
+        entry["pdf"] = json!(outside);
+        assert!(checked_preview(&dir, &entry, "current").is_err());
+        Ok(())
+    }
 }
